@@ -16,6 +16,18 @@ import { fileURLToPath } from 'url';
 import https from 'https';
 import tls from 'tls';
 import { monitoredHosts } from './serverMerge.js';
+import {
+  round1,
+  glancesApiPath,
+  glancesProbeOrder,
+  normalizeGlancesAll,
+  pickHostTemp,
+  parseContainerHealth,
+} from './glances.js';
+
+// Re-exported for callers/tests that import these from monitor.js.
+export { pickHostTemp, parseContainerHealth };
+
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -41,7 +53,7 @@ const NETWORK_PREV_PATH = join(MONITOR_CONFIG_DIR, 'monitor-net-prev.json');
 // used to estimate how long the battery will last under the average load.
 const solarLoadHistory = new Map();
 const opnsenseInterfaceSamples = new Map();
-const glancesApiMajor = new Map(); // `${host.url}|${user}` → 3 | 4 (last known working Glances API major)
+const glancesApiMajor = new Map(); // `${host.url}|${user}` → 3 | 4 | 5 (last known working Glances API major)
 // ntopng credential scheme that authenticated successfully, keyed by
 // `url|username` so we don't re-probe every poll. Values: 'token' | 'basic'.
 const ntopngAuthSchemes = new Map();
@@ -56,27 +68,6 @@ const ntopngTalkerSamples = new Map();
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-const round1 = n => (typeof n === 'number' ? Math.round(n * 10) / 10 : null);
-
-// Parse a Glances uptime string (e.g. "7 days, 3:59:51") → { seconds, formatted }.
-function parseGlancesUptime(value) {
-  if (typeof value !== 'string') return { seconds: null, formatted: null };
-  const m = value.match(/(?:(\d+)\s*days?,\s*)?(\d+):(\d+):(\d+)/);
-  if (!m) return { seconds: null, formatted: value };
-  const days = parseInt(m[1] || '0', 10);
-  const hours = parseInt(m[2], 10);
-  const mins = parseInt(m[3], 10);
-  const secs = parseInt(m[4], 10);
-  return { seconds: days * 86400 + hours * 3600 + mins * 60 + secs, formatted: value };
-}
-
-function pickRootFs(fsList) {
-  if (!Array.isArray(fsList) || fsList.length === 0) return {};
-  const root = fsList.find(f => f && f.mnt_point === '/');
-  if (root) return root;
-  return fsList.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0] || {};
-}
 
 function formatBytes(bytes) {
   if (bytes == null || !Number.isFinite(bytes)) return null;
@@ -153,32 +144,6 @@ export function estimateBatteryRuntime(key, soc, batteryPowerW, loadPowerW, batt
   }
 
   return null;
-}
-
-// Docker status string parser. Glances returns simple status strings (not
-// the full Docker CLI "Up 2 hours (healthy)" format), so we handle both.
-export function parseContainerHealth(statusStr) {
-  if (!statusStr || typeof statusStr !== 'string') return { state: 'other', health: 'none' };
-  const s = statusStr.toLowerCase().trim();
-  // Simple single-word statuses (Glances default format)
-  if (s === 'running') return { state: 'running', health: 'none' };
-  if (s === 'healthy') return { state: 'running', health: 'healthy' };
-  if (s === 'unhealthy') return { state: 'running', health: 'unhealthy' };
-  if (s === 'restarting') return { state: 'restarting', health: 'none' };
-  if (s === 'paused') return { state: 'paused', health: 'none' };
-  if (s === 'exited' || s === 'dead') return { state: s, health: 'none' };
-  if (s === 'removing') return { state: 'other', health: 'none' };
-  // Docker CLI format: "Up 2 hours (healthy)" etc.
-  if (s.includes('restarting')) return { state: 'restarting', health: 'none' };
-  if (s.includes('paused')) return { state: 'paused', health: 'none' };
-  if (s.includes('exited') || s.includes('dead')) return { state: s.includes('dead') ? 'dead' : 'exited', health: 'none' };
-  if (s.startsWith('up ') || s.includes('(healthy)') || s.includes('(unhealthy)') || s.includes('(health: starting)')) {
-    return {
-      state: 'running',
-      health: s.includes('(healthy)') ? 'healthy' : s.includes('(unhealthy)') ? 'unhealthy' : s.includes('(health: starting)') ? 'starting' : 'none',
-    };
-  }
-  return { state: 'other', health: 'none' };
 }
 
 // Fetch a URL with Basic auth, returning { ok, status, data, error }.
@@ -263,142 +228,44 @@ function formatTime(seconds) {
 // Source fetchers
 // ---------------------------------------------------------------------------
 
-// Distil a representative host temperature from a Glances `sensors` payload.
-// v4 returns an array of { label, unit, value, warning, critical, type }; v3
-// returns a dict of named sensor arrays. Prefer the "main" thermal sensor
-// (one that reports a warning/critical threshold — e.g. Package/Composite/CPU/
-// Tctl), falling back to the highest reading.
-export function pickHostTemp(sensors) {
-  const isTemp = s => s && Number.isFinite(Number(s.value)) && (
-    /^°?[CF]$/i.test(String(s.unit)) || String(s.type || '').toLowerCase().startsWith('temperature'));
-  const temps = [];
-  if (Array.isArray(sensors)) {
-    for (const s of sensors) if (isTemp(s)) temps.push(s);
-  } else if (sensors && typeof sensors === 'object') {
-    for (const group of Object.values(sensors)) {
-      if (Array.isArray(group)) for (const s of group) if (isTemp(s)) temps.push(s);
-    }
-  }
-  if (temps.length === 0) return null;
-  const withThreshold = temps.filter(s =>
-    (s.warning != null && Number(s.warning) > 0 && Number.isFinite(Number(s.warning))) ||
-    (s.critical != null && Number(s.critical) > 0 && Number.isFinite(Number(s.critical))));
-  const isMain = s => /package|composite|cpu|tctl|soc|\bpkg\b/i.test(String(s.label || ''));
-  const pool = withThreshold.length ? withThreshold : temps;
-  const chosen = pool.find(isMain) || pool.reduce((mx, s) => (Number(s.value) > Number(mx.value) ? s : mx), pool[0]);
-  const warn = chosen.warning != null && chosen.warning > 0 ? round1(Number(chosen.warning)) : null;
-  const crit = chosen.critical != null && chosen.critical > 0 ? round1(Number(chosen.critical)) : null;
-  return {
-    value: round1(Number(chosen.value)),
-    label: String(chosen.label || ''),
-    warning: warn,
-    critical: crit,
-    max: round1(Math.max(...temps.map(s => Number(s.value)))),
-  };
-}
-
+// Glances payload normalization (temperature, CPU/memory/disk, containers…)
+// lives in glances.js so the monitor and Server stats share one implementation.
 async function fetchGlancesHost(host) {
-  // Prefer the last-known-working API major so hosts that only run Glances v3
-  // don't eat a guaranteed 404 probe on every poll; the other major stays as a
-  // fallback so a version change self-heals.
+  // Prefer the last-known-working API major so hosts that only run an older
+  // Glances don't eat a guaranteed 404 probe on every poll; the other majors
+  // stay as fallbacks so an in-place upgrade self-heals.
   const cacheKey = `${host.url}|${host.username || ''}`;
-  const preferred = glancesApiMajor.get(cacheKey) === 3 ? '/api/3/all' : '/api/4/all';
-  const targets = [preferred, preferred === '/api/3/all' ? '/api/4/all' : '/api/3/all'];
+  const targets = glancesProbeOrder(glancesApiMajor.get(cacheKey)).map(glancesApiPath);
   for (const t of targets) {
     const r = await fetchJson(`${host.url}${t}`, host.username, host.password);
     if (!r.ok) {
       if (r.error.includes('404')) continue;
       return { host: { id: host.id, name: host.name }, status: 'down', error: r.error };
     }
-    glancesApiMajor.set(cacheKey, t === '/api/3/all' ? 3 : 4);
-    const all = r.data;
-    const cpu = all.cpu || {};
-    const core = all.core || {};
-    const mem = all.mem || {};
-    const load = all.load || {};
-    const sys = all.system || {};
-    const quick = all.quicklook || {};
-    const fs = pickRootFs(all.fs);
-    const uptime = parseGlancesUptime(all.uptime);
-    const rawContainers = Array.isArray(all.containers) ? all.containers
-      : (Array.isArray(all.containers?.containers) ? all.containers.containers : []);
+    glancesApiMajor.set(cacheKey, Number(t.match(/\/api\/(\d+)\//)?.[1]));
 
-    // Network — sum all interfaces if available. Glances v4 uses
-    // bytes_recv_rate_per_sec / bytes_sent_rate_per_sec (bytes/s).
-    // Older versions or Glances v3 may use rx / tx.
-    let rxBps = null, txBps = null;
-    if (Array.isArray(all.network)) {
-      rxBps = all.network.reduce((s, iface) => s + (
-        typeof iface.bytes_recv_rate_per_sec === 'number' ? iface.bytes_recv_rate_per_sec
-        : typeof iface.rx === 'number' ? iface.rx
-        : 0), 0);
-      txBps = all.network.reduce((s, iface) => s + (
-        typeof iface.bytes_sent_rate_per_sec === 'number' ? iface.bytes_sent_rate_per_sec
-        : typeof iface.tx === 'number' ? iface.tx
-        : 0), 0);
-      rxBps = rxBps > 0 ? rxBps : null;
-      txBps = txBps > 0 ? txBps : null;
-    } else if (all.network && typeof all.network.rx === 'number') {
-      rxBps = all.network.rx; txBps = all.network.tx ?? null;
-    }
-
-    const containers = rawContainers.map(c => {
-      const statusStr = c.status || c.Status || '';
-      const h = parseContainerHealth(statusStr);
-      return {
-        name: c.name || '—',
-        image: Array.isArray(c.image) ? c.image.join(', ') : (c.image || c.Image || ''),
-        state: h.state,
-        health: h.health,
-        uptime: c.uptime || c.Uptime || null,
-        statusStr,
-      };
-    });
+    const n = normalizeGlancesAll(r.data);
 
     // Determine host-level status from metrics.
-    const cpuPct = round1(cpu.total);
-    const memPct = round1(mem.percent);
-    const diskPct = round1(fs.percent);
-    const temp = pickHostTemp(all.sensors);
     let hostStatus = 'ok';
-    if (cpuPct !== null && cpuPct >= 95) hostStatus = 'degraded';
-    if (memPct !== null && memPct >= 95) hostStatus = 'degraded';
-    if (diskPct !== null && diskPct >= 95) hostStatus = 'degraded';
-    if (temp && temp.critical != null && temp.critical > 0 && temp.value >= temp.critical) hostStatus = 'degraded';
+    if (n.cpu.percent !== null && n.cpu.percent >= 95) hostStatus = 'degraded';
+    if (n.memory.percent !== null && n.memory.percent >= 95) hostStatus = 'degraded';
+    if (n.disk.percent !== null && n.disk.percent >= 95) hostStatus = 'degraded';
+    if (n.temperature?.critical > 0 && n.temperature.value >= n.temperature.critical) hostStatus = 'degraded';
 
     return {
       host: { id: host.id, name: host.name },
       status: hostStatus,
-      temperature: temp,
-      cpu: {
-        percent: cpuPct,
-        cores: cpu.cpucore ?? core.log ?? null,
-        model: quick.cpu_name || null,
-        load: {
-          '1m': typeof load.min1 === 'number' ? load.min1 : null,
-          '5m': typeof load.min5 === 'number' ? load.min5 : null,
-          '15m': typeof load.min15 === 'number' ? load.min15 : null,
-        },
-      },
-      memory: {
-        total: mem.total ?? null,
-        used: mem.used ?? null,
-        percent: memPct,
-      },
-      disk: {
-        total: fs.size ?? null,
-        used: fs.used ?? null,
-        percent: diskPct,
-      },
-      network: { rxBps, txBps },
-      uptime,
-      system: {
-        hostname: sys.hostname || 'unknown',
-        platform: sys.os_name || 'unknown',
-        distro: sys.linux_distro || sys.hr_name || '',
-        glancesVersion: typeof all.version === 'string' ? all.version : undefined,
-      },
-      containers,
+      temperature: n.temperature,
+      cpu: n.cpu,
+      memory: n.memory,
+      disk: n.disk,
+      network: n.network,
+      uptime: n.uptime,
+      system: n.system,
+      containers: n.containers.map(({ name, image, statusStr, state, health, uptime }) => ({
+        name, image, statusStr, state, health, uptime,
+      })),
     };
   }
   return { host: { id: host.id, name: host.name }, status: 'down', error: 'Glances API not found' };

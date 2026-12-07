@@ -179,7 +179,9 @@ function StatsView({ serverUrl, username, password, paused }: { serverUrl?: stri
             ) : (
               <ul>
                 {containers.map((c) => {
-                  const running = /running|up/i.test(c.status);
+                  // Glances v4 reports "running"/"Up 2 hours", v5 reports bare
+                  // "healthy"/"unhealthy"/"running" — all mean the container is up.
+                  const running = /running|up|healthy/i.test(c.status);
                   return (
                     <li key={`${c.name}-${c.image}`} className="ui-row">
                       <span className="ui-status-dot" data-on={running || undefined} role="img" aria-label={c.status} />

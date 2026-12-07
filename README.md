@@ -14,7 +14,7 @@ A modern, responsive dashboard for managing homelab services built with React, T
 - **Server Stats**: Live CPU, memory, disk, uptime, and system info for the
   host machine HomeDash runs on — plus any other servers you add. Remote
   servers run [Glances](https://nicolargo.github.io/glances/) (web server on
-  port 61208); HomeDash reads their REST API (v4 with automatic v3 fallback) to
+  port 61208); HomeDash reads their REST API (v5, with automatic v4/v3 fallback) to
   show metrics **and the Docker containers** running on each host, all from one
   panel. Password-protected Glances instances are supported via optional
   username/password (HTTP Basic auth)

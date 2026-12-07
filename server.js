@@ -18,6 +18,7 @@ import {
 } from './auth.js';
 import { redactConfigForPublic, mergePrivateSections } from './configRedaction.js';
 import { mergeServerLists } from './serverMerge.js';
+import { GLANCES_API_MAJORS, glancesApiPath, normalizeGlancesAll } from './glances.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -750,96 +751,28 @@ app.get('/api/stats', requireAuth, async (req, res) => {
   }
 });
 
-// Parse a Glances uptime string (e.g. "7 days, 3:59:51" or "3:59:51") into
-// seconds + keep the human-readable string for display.
-function parseGlancesUptime(value) {
-  if (typeof value !== 'string') return { seconds: null, formatted: null };
-  const m = value.match(/(?:(\d+)\s*days?,\s*)?(\d+):(\d+):(\d+)/);
-  if (!m) return { seconds: null, formatted: value };
-  const days = parseInt(m[1] || '0', 10);
-  const hours = parseInt(m[2], 10);
-  const mins = parseInt(m[3], 10);
-  const secs = parseInt(m[4], 10);
-  return { seconds: days * 86400 + hours * 3600 + mins * 60 + secs, formatted: value };
-}
-
-// Pick the most relevant filesystem from the Glances fs list: prefer root "/",
-// otherwise the largest mounted filesystem.
-function pickRootFs(fsList) {
-  if (!Array.isArray(fsList) || fsList.length === 0) return {};
-  const root = fsList.find(f => f && f.mnt_point === '/');
-  if (root) return root;
-  return fsList.slice().sort((a, b) => (b.size || 0) - (a.size || 0))[0] || {};
-}
-
-const round1 = n => (typeof n === 'number' ? Math.round(n * 10) / 10 : null);
-
-// Transform a Glances `/api/4/all` payload into the ServerStats shape used by the
-// frontend, adding a `containers` array (Docker/Podman) and `source: 'glances'`.
+// Transform a Glances snapshot (any API major) into the ServerStats shape used
+// by the frontend, adding a `containers` array (Docker/Podman) and
+// `source: 'glances'`. Payload differences between API v3/v4/v5 live in
+// glances.js so this proxy and the monitor poller normalize identically.
 function normalizeGlances(all) {
-  const cpu = all.cpu || {};
-  const core = all.core || {};
-  const mem = all.mem || {};
-  const load = all.load || {};
-  const sys = all.system || {};
-  const quick = all.quicklook || {};
-  const fs = pickRootFs(all.fs);
-  const uptime = parseGlancesUptime(all.uptime);
-  // Glances v4 returns a flat container list; v3's /all nests it under
-  // { version, version_podman, containers: [...] }.
-  const containers = Array.isArray(all.containers)
-    ? all.containers
-    : (Array.isArray(all.containers?.containers) ? all.containers.containers : []);
-
+  const n = normalizeGlancesAll(all);
   return {
-    cpu: {
-      percent: round1(cpu.total),
-      cores: cpu.cpucore ?? core.log ?? null,
-      model: quick.cpu_name || null,
-      load: {
-        '1m': typeof load.min1 === 'number' ? load.min1 : null,
-        '5m': typeof load.min5 === 'number' ? load.min5 : null,
-        '15m': typeof load.min15 === 'number' ? load.min15 : null,
-      },
-    },
-    memory: {
-      total: mem.total ?? null,
-      used: mem.used ?? null,
-      free: mem.free ?? null,
-      percent: round1(mem.percent),
-    },
-    disk: {
-      total: fs.size ?? null,
-      used: fs.used ?? null,
-      free: fs.free ?? null,
-      percent: round1(fs.percent),
-    },
-    uptime,
-    system: {
-      hostname: sys.hostname || 'unknown',
-      platform: sys.os_name || 'unknown',
-      arch: sys.platform || '',
-      release: sys.os_version || '',
-      type: sys.os_name || '',
-      distro: sys.linux_distro || sys.hr_name || '',
-      glancesVersion: typeof all.version === 'string' ? all.version : undefined,
-    },
-    containers: containers.map(c => {
-      const image = c.image ?? c.Image;
-      const mem = c.memory || {};
-      return {
-        name: c.name || '—',
-        image: Array.isArray(image) ? image.join(', ') : (image || ''),
-        status: c.status || c.Status || '',
-        cpuPercent: round1(typeof c.cpu_percent === 'number' ? c.cpu_percent : c.cpu?.total),
-        memoryUsage: typeof c.memory_usage === 'number' ? c.memory_usage
-          : (typeof mem.usage === 'number' ? mem.usage : null),
-        memoryLimit: typeof c.memory_limit === 'number' ? c.memory_limit
-          : (typeof mem.limit === 'number' ? mem.limit : null),
-        uptime: c.uptime || c.Uptime || null,
-        engine: c.engine || null,
-      };
-    }),
+    cpu: n.cpu,
+    memory: n.memory,
+    disk: n.disk,
+    uptime: n.uptime,
+    system: n.system,
+    containers: n.containers.map((c) => ({
+      name: c.name,
+      image: c.image,
+      status: c.statusStr,
+      cpuPercent: c.cpuPercent,
+      memoryUsage: c.memoryUsage,
+      memoryLimit: c.memoryLimit,
+      uptime: c.uptime,
+      engine: c.engine,
+    })),
     source: 'glances',
     timestamp: Date.now(),
   };
@@ -847,11 +780,12 @@ function normalizeGlances(all) {
 
 // GET /api/stats/remote?url=<glancesBase> - Proxy + normalize stats from a Glances
 // instance (REST API on port 61208). The browser can't reach private-network hosts
-// directly (CORS / mixed content), so the server fetches `${base}/api/4/all` on its
-// behalf and maps the response into the ServerStats shape (incl. Docker containers).
+// directly (CORS / mixed content), so the server fetches the snapshot
+// (`/api/5/all`, falling back to v4/v3) on its behalf and maps the response into
+// the ServerStats shape (incl. Docker containers).
 // Supports password-protected instances via HTTP Basic auth: credentials may be sent
 // in the `x-glances-username` / `x-glances-password` headers or embedded in the URL
-// (http://user:pass@host). Falls back to the Glances v3 API for older instances.
+// (http://user:pass@host). Falls back to older API majors for older instances.
 // Admin only: this is an open outbound proxy (SSRF) and forwards Basic-auth creds.
 app.get('/api/stats/remote', requireAuth, async (req, res) => {
   const raw = req.query.url;
@@ -882,7 +816,7 @@ app.get('/api/stats/remote', requireAuth, async (req, res) => {
   const base = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
   const targets = /\/api\/\d+$/.test(base)
     ? [`${base}/all`]
-    : [`${base}/api/4/all`, `${base}/api/3/all`];
+    : GLANCES_API_MAJORS.map((m) => `${base}${glancesApiPath(m)}`);
 
   let lastError = 'Unable to reach remote server';
   for (const target of targets) {
